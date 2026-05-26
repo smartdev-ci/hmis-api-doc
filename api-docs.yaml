@@ -1,0 +1,2714 @@
+openapi: 3.0.3
+info:
+  title: HMIS API - Hankes Music Intelligence System
+  description: |
+    API REST pour le systeme de reconnaissance musicale HMIS.
+
+    ## Contexte
+    HMIS permet de recenser les etablissements diffusant de la musique en Cote d'Ivoire
+    et de suivre les oeuvres musicales diffusees pour la gestion des droits d'auteur.
+
+    ## Systeme d'authentification
+    - Authentification par JWT avec Refresh Token (Access : 15min, Refresh : 7j)
+    - OTP SMS pour la validation (code 6 chiffres, TTL 10min)
+    - RBAC par roles metier
+
+    ## Roles disponibles
+    - **admin** : acces complet, gestion globale, analytics, rapports, utilisateurs et recenseurs
+    - **recenseur** : agent terrain, creation d'utilisateurs rattachables et d'etablissements
+    - **etablissement** : gerant d'etablissement, capture audio, profil, historique
+    - **artiste** : inscription publique, recapitulatif de ses diffusions
+    - **partenaire** : BURIDA et partenaires institutionnels, consultation rapports uniquement
+
+    ## Architecture
+    App Mobile (React Native) -> API Express/TypeScript -> Supabase PostgreSQL via Prisma + ACRCloud
+
+    ## Environnements
+    - Production : https://api.hmis-project.ci/v1
+    - Staging : https://hankes-hmi-api-release.onrender.com/v1
+    - Local : http://localhost:3000/v1
+  version: 2.0.0
+  contact:
+    name: HMIS Support & HANKES
+    email: contact@hmis-project.ci
+  license:
+    name: Confidentiel & HANKES Technologies
+    url: https://hmis-project.ci/license
+
+servers:
+  - url: https://api.hmis-project.ci/v1
+    description: Production
+  - url: https://hankes-hmi-api-release.onrender.com/v1
+    description: Staging
+  - url: http://localhost:3000/v1
+    description: Local Development
+
+tags:
+  - name: Authentification
+    description: Inscription, connexion, tokens JWT et OTP
+  - name: Établissements
+    description: Gestion des établissements musicaux (bars, maquis, caves…)
+  - name: Utilisateurs
+    description: Gestion des comptes utilisateurs (admin uniquement)
+  - name: Artistes
+    description: Inscription et profil des artistes musicaux
+  - name: Audio
+    description: Capture audio et reconnaissance musicale via ACRCloud
+  - name: Diffusions
+    description: Historique des diffusions musicales identifiées
+  - name: Dashboard
+    description: KPIs, classements et statistiques (admin)
+  - name: Rapports
+    description: Génération et téléchargement de rapports PDF/Excel
+  - name: Devices
+    description: Enregistrement des appareils mobiles
+  - name: Notifications
+    description: Notifications in-app de l'utilisateur connecté
+  - name: Upload
+    description: Upload d'images vers le stockage distant
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Token JWT obtenu après `POST /auth/login`. Durée de vie : 15 minutes.
+        Renouvelez-le avec `POST /auth/refresh`.
+
+  schemas:
+    # ─── Succès générique ────────────────────────────────────────────
+    SuccessMessage:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: string
+          example: "Message d'erreur détaillé"
+
+    Pagination:
+      type: object
+      properties:
+        page:
+          type: integer
+          example: 1
+        limit:
+          type: integer
+          example: 20
+        total:
+          type: integer
+          example: 150
+        totalPages:
+          type: integer
+          example: 8
+
+    # ─── Auth ────────────────────────────────────────────────────────
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: admin@hmis.ci
+        password:
+          type: string
+          minLength: 8
+          example: MotDePasse123!
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9\-_]{16,64}$'
+          description: Identifiant unique de l'appareil mobile (optionnel)
+          example: device-abcd1234efgh5678
+
+    LoginResponse:
+      type: object
+      properties:
+        success:
+          type: boolean
+        accessToken:
+          type: string
+          description: JWT valide 15 minutes. À inclure dans Authorization Bearer.
+        refreshToken:
+          type: string
+          description: Token de renouvellement, valide 7 jours.
+        expiresIn:
+          type: integer
+          example: 900
+          description: Durée de vie de l'access token en secondes.
+        tokenType:
+          type: string
+          example: Bearer
+        user:
+          $ref: '#/components/schemas/UserSummary'
+
+    RegisterRequest:
+      type: object
+      required: [email, password, nom, telephone]
+      properties:
+        email:
+          type: string
+          format: email
+          example: gerant@maquis.ci
+        password:
+          type: string
+          minLength: 8
+          example: MotDePasse123!
+        nom:
+          type: string
+          maxLength: 255
+          example: Kouassi Jean-Baptiste
+        telephone:
+          type: string
+          description: Format E.164 obligatoire
+          example: "+2250700000001"
+        role:
+          type: string
+          enum: [admin, etablissement, partenaire]
+          default: etablissement
+
+    OtpRequestBody:
+      type: object
+      required: [phone, purpose]
+      properties:
+        phone:
+          type: string
+          description: Numéro au format E.164
+          example: "+2250700000001"
+        purpose:
+          type: string
+          enum: [REGISTER, LOGIN, PASSWORD_RESET, TWO_FACTOR]
+
+    OtpVerifyBody:
+      type: object
+      required: [phone, otp]
+      properties:
+        phone:
+          type: string
+          example: "+2250700000001"
+        otp:
+          type: string
+          minLength: 6
+          maxLength: 6
+          example: "482951"
+
+    ChangePasswordBody:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+          minLength: 8
+        newPassword:
+          type: string
+          minLength: 8
+
+    # ─── Users ───────────────────────────────────────────────────────
+    UserSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        nom:
+          type: string
+        role:
+          type: string
+          enum: [admin, recenseur, etablissement, partenaire, artiste]
+        etablissementId:
+          type: string
+          format: uuid
+          nullable: true
+
+    UserDetail:
+      allOf:
+        - $ref: '#/components/schemas/UserSummary'
+        - type: object
+          properties:
+            telephone:
+              type: string
+            isVerified:
+              type: boolean
+            isActive:
+              type: boolean
+            createdAt:
+              type: string
+              format: date-time
+
+    CreateUserBody:
+      type: object
+      required: [email, password, nom, telephone, role]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        nom:
+          type: string
+          maxLength: 255
+        telephone:
+          type: string
+          example: "+2250700000001"
+        role:
+          type: string
+          enum: [admin, etablissement, partenaire, recenseur, artiste]
+        isVerified:
+          type: boolean
+          default: false
+        isActive:
+          type: boolean
+          default: true
+
+    CreateRecenseurBody:
+      type: object
+      required: [email, password, nom, prenom, telephone, numeroPiece, typePiece, dateNaissance, photoIdentiteUrl]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        nom:
+          type: string
+        prenom:
+          type: string
+        telephone:
+          type: string
+          example: "+2250700000002"
+        numeroPiece:
+          type: string
+          minLength: 3
+          maxLength: 50
+          example: CNI-12345678
+        typePiece:
+          type: string
+          enum: [cni, passeport, titre_sejour, carte_consulaire]
+        dateNaissance:
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+          example: "1990-05-15"
+        photoIdentiteUrl:
+          type: string
+          format: uri
+
+    # ─── Établissements ──────────────────────────────────────────────
+    EtablissementBase:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        nom:
+          type: string
+          example: Le Maquis du Plateau
+        type:
+          type: string
+          enum: [bar, maquis, cave, boite_de_nuit, restaurant, hotel]
+        adresse:
+          type: string
+          example: 12 Rue du Commerce
+        ville:
+          type: string
+          example: Abidjan
+        region:
+          type: string
+          example: Lagunes
+        latitude:
+          type: number
+          format: float
+          nullable: true
+          example: 5.3600
+        longitude:
+          type: number
+          format: float
+          nullable: true
+          example: -4.0083
+        telephone:
+          type: string
+          example: "+2250700000001"
+        email:
+          type: string
+          format: email
+          nullable: true
+        capacite:
+          type: integer
+          nullable: true
+          example: 80
+        licence:
+          type: string
+          nullable: true
+          example: LIC-2024-ABJ-001
+        isActive:
+          type: boolean
+        isVerified:
+          type: boolean
+        gerantId:
+          type: string
+          format: uuid
+        creePar:
+          type: string
+          format: uuid
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateEtablissementBody:
+      type: object
+      required: [nom, type, adresse, ville, region, telephone]
+      description: >
+        Soit `gerantId` (UUID d'un utilisateur existant avec le rôle `etablissement`),
+        soit les 4 champs `gerantEmail + gerantNom + gerantTelephone + gerantPassword`
+        pour créer le gérant à la volée. Les deux options sont mutuellement exclusives.
+      properties:
+        nom:
+          type: string
+          example: Le Maquis du Plateau
+        type:
+          type: string
+          enum: [bar, maquis, cave, boite_de_nuit, restaurant, hotel]
+          example: maquis
+        adresse:
+          type: string
+          example: 12 Rue du Commerce
+        ville:
+          type: string
+          example: Abidjan
+        region:
+          type: string
+          example: Lagunes
+        latitude:
+          type: number
+          example: 5.3600
+        longitude:
+          type: number
+          example: -4.0083
+        telephone:
+          type: string
+          example: "+2250700000001"
+        email:
+          type: string
+          format: email
+          example: contact@maquis-plateau.ci
+        capacite:
+          type: integer
+          example: 80
+        licence:
+          type: string
+          example: LIC-2024-ABJ-001
+        gerantId:
+          type: string
+          format: uuid
+          description: UUID d'un gérant déjà existant (rôle etablissement). Exclusif avec gerant*.
+        gerantEmail:
+          type: string
+          format: email
+          description: Email du nouveau gérant à créer. Requis si gerantId absent.
+          example: gerant@maquis-plateau.ci
+        gerantNom:
+          type: string
+          description: Nom complet du nouveau gérant.
+          example: Kouassi Jean-Baptiste
+        gerantTelephone:
+          type: string
+          description: Téléphone E.164 du nouveau gérant.
+          example: "+2250700000002"
+        gerantPassword:
+          type: string
+          minLength: 8
+          description: Mot de passe du nouveau gérant (min 8 caractères).
+          example: MotDePasse123!
+
+    UpdateEtablissementBody:
+      type: object
+      description: Tous les champs sont optionnels. Seuls les champs envoyés seront mis à jour.
+      properties:
+        nom:
+          type: string
+        type:
+          type: string
+          enum: [bar, maquis, cave, boite_de_nuit, restaurant, hotel]
+        adresse:
+          type: string
+        ville:
+          type: string
+        region:
+          type: string
+        latitude:
+          type: number
+        longitude:
+          type: number
+        telephone:
+          type: string
+        email:
+          type: string
+          format: email
+        capacite:
+          type: integer
+        licence:
+          type: string
+
+    # ─── Audio ───────────────────────────────────────────────────────
+    AudioSyncItem:
+      type: object
+      required: [etablissementId, duree, format, taille, deviceId, capturedAt]
+      properties:
+        etablissementId:
+          type: string
+          format: uuid
+        duree:
+          type: number
+          description: Durée de la capture en secondes
+          example: 15
+        format:
+          type: string
+          example: audio/wav
+        taille:
+          type: number
+          description: Taille du fichier en octets
+          example: 264000
+        deviceId:
+          type: string
+          example: device-abcd1234efgh5678
+        capturedAt:
+          type: string
+          format: date-time
+
+    # ─── Devices ─────────────────────────────────────────────────────
+    CreateDeviceBody:
+      type: object
+      required: [deviceId, platform, appVersion, osVersion]
+      properties:
+        deviceId:
+          type: string
+          pattern: '^[a-zA-Z0-9\-_]{16,64}$'
+          example: device-abcd1234efgh5678
+        platform:
+          type: string
+          enum: [ios, android]
+        appVersion:
+          type: string
+          example: "2.1.0"
+        osVersion:
+          type: string
+          example: "iOS 17.4"
+        etablissementId:
+          type: string
+          format: uuid
+          nullable: true
+        pushToken:
+          type: string
+          description: Token FCM (Android) ou APNs (iOS) pour les push notifications
+          nullable: true
+
+    # ─── Rapports ────────────────────────────────────────────────────
+    CreateRapportBody:
+      type: object
+      required: [type, dateDebut, dateFin]
+      properties:
+        type:
+          type: string
+          enum: [etablissement, periode, artiste]
+          description: >
+            `etablissement` = rapport sur un établissement spécifique,
+            `periode` = rapport global sur une période,
+            `artiste` = rapport centré sur un artiste.
+        dateDebut:
+          type: string
+          format: date-time
+          example: "2024-01-01T00:00:00.000Z"
+        dateFin:
+          type: string
+          format: date-time
+          example: "2024-03-31T23:59:59.000Z"
+        format:
+          type: string
+          enum: [pdf, excel]
+          default: pdf
+        etablissementId:
+          type: string
+          format: uuid
+          nullable: true
+        metadata:
+          type: object
+          nullable: true
+
+    # ─── Artistes ────────────────────────────────────────────────────
+    RegisterArtisteBody:
+      type: object
+      required: [email, password, nom, telephone, nomArtiste]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+        nom:
+          type: string
+          maxLength: 255
+          example: Yao Kouakou
+        telephone:
+          type: string
+          example: "+2250700000010"
+        nomArtiste:
+          type: string
+          maxLength: 255
+          example: DJ YKK
+        bio:
+          type: string
+          maxLength: 1000
+          example: Artiste ivoirien spécialisé en afrobeat
+        isrc:
+          type: string
+          maxLength: 50
+          description: Code ISRC de l'artiste (International Standard Recording Code)
+          example: CI-A01-24-00001
+
+security:
+  - BearerAuth: []
+
+paths:
+
+  # ══════════════════════════════════════════════════════════════════
+  # AUTH
+  # ══════════════════════════════════════════════════════════════════
+
+  /auth/register:
+    post:
+      tags: [Authentification]
+      summary: Créer un compte
+      description: >
+        Inscrit un nouvel utilisateur. Après l'inscription, un code OTP à 6 chiffres
+        est envoyé par SMS. Le compte reste non vérifié tant que l'OTP n'est pas validé
+        via `POST /auth/otp/verifier`. Sans vérification, la connexion sera refusée.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Compte créé, OTP envoyé par SMS
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  userId:
+                    type: string
+                    format: uuid
+                  otpExpireIn:
+                    type: integer
+                    example: 600
+                    description: Durée de validité de l'OTP en secondes
+        '409':
+          description: Email ou téléphone déjà utilisé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/login:
+    post:
+      tags: [Authentification]
+      summary: Se connecter
+      description: >
+        Authentifie l'utilisateur et retourne un `accessToken` (15 min) et un
+        `refreshToken` (7 jours). Stockez le `accessToken` dans vos headers
+        (`Authorization: Bearer <token>`). Utilisez le `refreshToken` pour
+        obtenir un nouveau `accessToken` sans redemander le mot de passe.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Connexion réussie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          description: Identifiants invalides
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Compte non vérifié ou suspendu
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/logout:
+    post:
+      tags: [Authentification]
+      summary: Se déconnecter
+      description: Révoque tous les refresh tokens de l'utilisateur connecté.
+      responses:
+        '200':
+          description: Déconnexion réussie
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /auth/refresh:
+    post:
+      tags: [Authentification]
+      summary: Renouveler le token d'accès
+      description: >
+        Échangez un `refreshToken` valide contre un nouveau pair `accessToken` /
+        `refreshToken`. L'ancien refresh token est révoqué immédiatement.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+      responses:
+        '200':
+          description: Nouveaux tokens générés
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  accessToken:
+                    type: string
+                  refreshToken:
+                    type: string
+                  expiresIn:
+                    type: integer
+                    example: 900
+                  tokenType:
+                    type: string
+        '401':
+          description: Refresh token invalide ou expiré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/otp/envoyer:
+    post:
+      tags: [Authentification]
+      summary: Envoyer un code OTP par SMS
+      description: >
+        Génère et envoie un code OTP à 6 chiffres valable 10 minutes.
+        Utilisez `purpose=REGISTER` après inscription, `PASSWORD_RESET` pour
+        réinitialiser le mot de passe.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpRequestBody'
+      responses:
+        '200':
+          description: OTP envoyé
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  otpExpireIn:
+                    type: integer
+                    example: 600
+
+  /auth/otp/verifier:
+    post:
+      tags: [Authentification]
+      summary: Vérifier un code OTP
+      description: >
+        Valide le code OTP reçu par SMS. Si le `purpose` était `REGISTER`,
+        le compte est automatiquement marqué comme vérifié (`isVerified: true`),
+        ce qui autorise la connexion.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpVerifyBody'
+      responses:
+        '200':
+          description: OTP vérifié avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          description: Code OTP invalide ou expiré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/password/reset:
+    post:
+      tags: [Authentification]
+      summary: Demander une réinitialisation de mot de passe
+      description: >
+        Envoie un lien de réinitialisation par email si le compte existe.
+        Par sécurité, la réponse est identique qu'un compte existe ou non.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '200':
+          description: Réponse générique (ne révèle pas si le compte existe)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /auth/password/reset/confirmer:
+    post:
+      tags: [Authentification]
+      summary: Confirmer la réinitialisation du mot de passe
+      description: Applique le nouveau mot de passe en utilisant le token reçu par email.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, newPassword]
+              properties:
+                token:
+                  type: string
+                newPassword:
+                  type: string
+                  minLength: 8
+      responses:
+        '200':
+          description: Mot de passe réinitialisé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /auth/me:
+    get:
+      tags: [Authentification]
+      summary: Profil de l'utilisateur connecté
+      description: Retourne les informations du compte associé au token JWT en cours.
+      responses:
+        '200':
+          description: Profil récupéré
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserDetail'
+        '404':
+          description: Utilisateur introuvable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /auth/changer-password:
+    patch:
+      tags: [Authentification]
+      summary: Changer son mot de passe
+      description: >
+        Permet à l'utilisateur connecté de changer son mot de passe.
+        Tous les refresh tokens existants sont révoqués après le changement :
+        l'utilisateur devra se reconnecter sur tous ses appareils.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordBody'
+      responses:
+        '200':
+          description: Mot de passe changé, reconnexion requise
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+        '400':
+          description: Mot de passe actuel incorrect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # ÉTABLISSEMENTS
+  # ══════════════════════════════════════════════════════════════════
+
+  /etablissements:
+    get:
+      tags: [Établissements]
+      summary: Lister les établissements
+      description: >
+        Retourne la liste paginée des établissements. Les recenseurs ne voient
+        que les établissements qu'ils ont créés. Les admins voient tout.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: ville
+          in: query
+          schema:
+            type: string
+            example: Abidjan
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [bar, maquis, cave, boite_de_nuit, restaurant, hotel]
+        - name: search
+          in: query
+          description: Recherche sur le nom ou l'adresse
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Liste paginée des établissements
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EtablissementBase'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+    post:
+      tags: [Établissements]
+      summary: Créer un établissement
+      description: >
+        Crée un établissement et son gérant en une seule opération atomique (transaction).
+
+        **Rôles autorisés** : `admin`, `recenseur`.
+
+        **Deux modes pour le gérant** :
+        - Mode A — gérant existant : fournissez uniquement `gerantId` (UUID d'un user
+          avec le rôle `etablissement` non encore lié à un établissement).
+        - Mode B — nouveau gérant : fournissez `gerantEmail`, `gerantNom`,
+          `gerantTelephone` et `gerantPassword`. Le compte gérant sera créé automatiquement.
+        Les deux modes sont mutuellement exclusifs.
+
+        L'établissement est créé avec `isVerified: false`. Un admin doit ensuite
+        appeler `POST /etablissements/{id}/valider` pour l'activer officiellement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEtablissementBody'
+            examples:
+              nouveau_gerant:
+                summary: Création avec un nouveau gérant
+                value:
+                  nom: Le Maquis du Plateau
+                  type: maquis
+                  adresse: 12 Rue du Commerce
+                  ville: Abidjan
+                  region: Lagunes
+                  latitude: 5.3600
+                  longitude: -4.0083
+                  telephone: "+2250700000001"
+                  email: contact@maquis-plateau.ci
+                  capacite: 80
+                  licence: LIC-2024-ABJ-001
+                  gerantEmail: gerant@maquis-plateau.ci
+                  gerantNom: Kouassi Jean-Baptiste
+                  gerantTelephone: "+2250700000002"
+                  gerantPassword: MotDePasse123!
+              gerant_existant:
+                summary: Création avec un gérant existant
+                value:
+                  nom: Cave de Cocody
+                  type: cave
+                  adresse: 45 Boulevard de la Paix
+                  ville: Abidjan
+                  region: Lagunes
+                  telephone: "+2250700000003"
+                  gerantId: 550e8400-e29b-41d4-a716-446655440000
+      responses:
+        '201':
+          description: Établissement créé avec succès
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  data:
+                    $ref: '#/components/schemas/EtablissementBase'
+        '400':
+          description: Données invalides ou gérant déjà lié
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Rôle insuffisant (ni admin ni recenseur)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /etablissements/{etablissementId}:
+    parameters:
+      - name: etablissementId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    get:
+      tags: [Établissements]
+      summary: Détails d'un établissement
+      description: >
+        Retourne les informations complètes d'un établissement.
+        Accessible par l'admin, le gérant de l'établissement, ou le recenseur
+        qui l'a créé.
+      responses:
+        '200':
+          description: Détails de l'établissement
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/EtablissementBase'
+        '404':
+          description: Établissement introuvable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    put:
+      tags: [Établissements]
+      summary: Modifier un établissement
+      description: >
+        Met à jour les informations d'un établissement. Seuls les champs
+        envoyés sont modifiés. Le gérant et les champs d'identité ne peuvent
+        pas être changés via cet endpoint.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateEtablissementBody'
+      responses:
+        '200':
+          description: Établissement mis à jour
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/EtablissementBase'
+
+    delete:
+      tags: [Établissements]
+      summary: Supprimer un établissement
+      description: Suppression définitive. Réservé aux admins.
+      responses:
+        '200':
+          description: Supprimé avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+        '403':
+          description: Réservé aux admins
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /etablissements/{etablissementId}/valider:
+    post:
+      tags: [Établissements]
+      summary: Valider un établissement (admin)
+      description: >
+        Passe `isVerified` à `true`. Action réservée aux admins.
+        Un établissement non vérifié n'apparaît pas dans les rapports officiels.
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Établissement validé
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/EtablissementBase'
+
+  /etablissements/{etablissementId}/suspendre:
+    post:
+      tags: [Établissements]
+      summary: Suspendre un établissement (admin)
+      description: Passe `isActive` à `false`. Les gérants suspendus ne peuvent plus se connecter.
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Établissement suspendu
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /etablissements/{etablissementId}/stats:
+    get:
+      tags: [Établissements]
+      summary: Statistiques de diffusion d'un établissement
+      description: >
+        Retourne le nombre de diffusions, musiques uniques, artistes uniques
+        et la durée totale diffusée pour un établissement, sur une période optionnelle.
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Statistiques calculées
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      etablissementId:
+                        type: string
+                        format: uuid
+                      totalDiffusions:
+                        type: integer
+                      musiquesUnique:
+                        type: integer
+                      artistesUnique:
+                        type: integer
+                      dureeTotaleHeures:
+                        type: number
+
+  /etablissements/{etablissementId}/diffusions:
+    get:
+      tags: [Établissements]
+      summary: Diffusions d'un établissement
+      description: Liste paginée des diffusions enregistrées pour un établissement donné.
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        '200':
+          description: Liste paginée des diffusions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+  /etablissements/{etablissementId}/users:
+    get:
+      tags: [Établissements]
+      summary: Utilisateurs liés à un établissement
+      description: Retourne les utilisateurs (hors gérant) associés à l'établissement via la table de liaison.
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Liste des utilisateurs liés
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  total:
+                    type: integer
+
+    post:
+      tags: [Établissements]
+      summary: Associer un utilisateur à un établissement
+      description: Lie un utilisateur existant à un établissement avec un rôle spécifique (ex. `staff`).
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId:
+                  type: string
+                  format: uuid
+                role:
+                  type: string
+                  default: staff
+                  maxLength: 50
+      responses:
+        '201':
+          description: Utilisateur lié avec succès
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /etablissements/{etablissementId}/users/{userId}:
+    delete:
+      tags: [Établissements]
+      summary: Retirer un utilisateur d'un établissement
+      parameters:
+        - name: etablissementId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Utilisateur retiré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  # ══════════════════════════════════════════════════════════════════
+  # UTILISATEURS
+  # ══════════════════════════════════════════════════════════════════
+
+  /utilisateurs:
+    get:
+      tags: [Utilisateurs]
+      summary: Lister les utilisateurs (admin)
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: role
+          in: query
+          schema:
+            type: string
+            enum: [admin, recenseur, etablissement, partenaire, artiste]
+        - name: actif
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Liste paginée des utilisateurs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/UserDetail'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+    post:
+      tags: [Utilisateurs]
+      summary: Créer un utilisateur (admin)
+      description: Crée un utilisateur avec n'importe quel rôle. Réservé aux admins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserBody'
+      responses:
+        '201':
+          description: Utilisateur créé
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserSummary'
+        '409':
+          description: Email ou téléphone déjà utilisé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /utilisateurs/etablissement:
+    post:
+      tags: [Utilisateurs]
+      summary: Créer un utilisateur gérant ou partenaire
+      description: >
+        Crée un utilisateur avec le rôle `etablissement` ou `partenaire`.
+        Accessible aux admins et recenseurs. Utile pour préparer un gérant
+        avant de l'associer à un établissement via `POST /etablissements`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, nom, telephone]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 8
+                nom:
+                  type: string
+                telephone:
+                  type: string
+                  example: "+2250700000005"
+                role:
+                  type: string
+                  enum: [etablissement, partenaire]
+                  default: etablissement
+                isVerified:
+                  type: boolean
+                  default: false
+                isActive:
+                  type: boolean
+                  default: true
+      responses:
+        '201':
+          description: Utilisateur créé
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: '#/components/schemas/UserSummary'
+
+  /utilisateurs/recenseur:
+    post:
+      tags: [Utilisateurs]
+      summary: Créer un agent recenseur (admin)
+      description: >
+        Crée un utilisateur avec le rôle `recenseur` et son profil associé
+        (pièce d'identité, date de naissance, photo). Réservé aux admins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRecenseurBody'
+      responses:
+        '201':
+          description: Agent recenseur créé avec profil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserSummary'
+                  profile:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      numeroPiece:
+                        type: string
+                      typePiece:
+                        type: string
+                      dateNaissance:
+                        type: string
+                        format: date-time
+
+  /utilisateurs/recenseurs:
+    get:
+      tags: [Utilisateurs]
+      summary: Lister les agents recenseurs (admin)
+      responses:
+        '200':
+          description: Liste des recenseurs avec leur profil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  total:
+                    type: integer
+
+  /utilisateurs/recenseurs/{recenseurId}/etablissements:
+    get:
+      tags: [Utilisateurs]
+      summary: Établissements créés par un recenseur (admin)
+      parameters:
+        - name: recenseurId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Liste des établissements du recenseur
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EtablissementBase'
+
+  /utilisateurs/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+
+    get:
+      tags: [Utilisateurs]
+      summary: Détails d'un utilisateur (admin)
+      responses:
+        '200':
+          description: Détails de l'utilisateur
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserDetail'
+
+    patch:
+      tags: [Utilisateurs]
+      summary: Modifier un utilisateur (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                nom:
+                  type: string
+                telephone:
+                  type: string
+                role:
+                  type: string
+                  enum: [admin, recenseur, etablissement, partenaire, artiste]
+                etablissementId:
+                  type: string
+                  format: uuid
+                isActive:
+                  type: boolean
+      responses:
+        '200':
+          description: Utilisateur mis à jour
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserSummary'
+
+    delete:
+      tags: [Utilisateurs]
+      summary: Désactiver un utilisateur (admin)
+      description: Soft-delete — passe `isActive` à `false` sans supprimer le compte.
+      responses:
+        '200':
+          description: Utilisateur désactivé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  # ══════════════════════════════════════════════════════════════════
+  # ARTISTES
+  # ══════════════════════════════════════════════════════════════════
+
+  /artistes/register:
+    post:
+      tags: [Artistes]
+      summary: Inscription d'un artiste
+      description: >
+        Crée simultanément le compte utilisateur (rôle `artiste`) et le profil artiste.
+        Route publique — aucun token requis.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterArtisteBody'
+      responses:
+        '201':
+          description: Artiste inscrit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  user:
+                    $ref: '#/components/schemas/UserSummary'
+                  profile:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      nomArtiste:
+                        type: string
+                      bio:
+                        type: string
+                      isrc:
+                        type: string
+
+  /artistes/me:
+    get:
+      tags: [Artistes]
+      summary: Profil de l'artiste connecté
+      description: Retourne le profil artiste de l'utilisateur connecté. Réservé au rôle `artiste`.
+      responses:
+        '200':
+          description: Profil artiste
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+
+    put:
+      tags: [Artistes]
+      summary: Mettre à jour le profil artiste
+      description: Modifie le nom d'artiste, la bio ou l'ISRC. Réservé au rôle `artiste`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                nomArtiste:
+                  type: string
+                bio:
+                  type: string
+                isrc:
+                  type: string
+      responses:
+        '200':
+          description: Profil mis à jour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /artistes/me/diffusions:
+    get:
+      tags: [Artistes]
+      summary: Diffusions de l'artiste connecté
+      description: >
+        Retourne le récapitulatif des diffusions de l'artiste : statistiques globales
+        et liste paginée des plays avec le nom de l'établissement et la date.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Récapitulatif des diffusions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      stats:
+                        type: object
+                      diffusions:
+                        type: array
+                        items:
+                          type: object
+                      pagination:
+                        $ref: '#/components/schemas/Pagination'
+
+  /artistes/me/musiques:
+    get:
+      tags: [Artistes]
+      summary: Musiques revendiquées par l'artiste
+      description: Liste des reconnaissances musicales que l'artiste a revendiquées comme siennes.
+      responses:
+        '200':
+          description: Liste des musiques revendiquées
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  total:
+                    type: integer
+
+  /artistes/me/revendiquer:
+    post:
+      tags: [Artistes]
+      summary: Revendiquer une musique reconnue
+      description: >
+        Permet à un artiste de revendiquer une musique identifiée par ACRCloud.
+        Fournissez soit `musicRecognitionId` (UUID de la reconnaissance), soit
+        `isrc` (code ISRC de la musique).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                musicRecognitionId:
+                  type: string
+                  format: uuid
+                isrc:
+                  type: string
+                  example: CI-A01-24-00001
+                nomArtiste:
+                  type: string
+      responses:
+        '201':
+          description: Musique revendiquée avec succès
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+
+  # ══════════════════════════════════════════════════════════════════
+  # AUDIO
+  # ══════════════════════════════════════════════════════════════════
+
+  /audio/config:
+    get:
+      tags: [Audio]
+      summary: Configuration de capture audio
+      description: >
+        Retourne les paramètres techniques recommandés pour la capture audio :
+        durée, format, fréquence d'échantillonnage, taille maximale, provider par défaut.
+        À appeler au démarrage de l'app mobile pour configurer le recorder.
+      responses:
+        '200':
+          description: Paramètres de capture
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      dureeExtraitSecondes:
+                        type: integer
+                        example: 15
+                      formatAudio:
+                        type: string
+                        example: wav
+                      frequenceEchantillonnage:
+                        type: integer
+                        example: 44100
+                      canaux:
+                        type: integer
+                        example: 1
+                      bitrate:
+                        type: integer
+                        example: 128
+                      tailleMaxMo:
+                        type: integer
+                        example: 10
+                      providers:
+                        type: array
+                        items:
+                          type: string
+
+  /audio/capturer:
+    post:
+      tags: [Audio]
+      summary: Capturer et identifier une musique
+      description: >
+        Envoie un extrait audio (multipart/form-data) pour identification en temps réel
+        via ACRCloud. La musique est identifiée et la reconnaissance est stockée en base.
+
+        **Champs du formulaire** :
+        - `audio` (fichier) : extrait WAV/MP3, max 10 MB
+        - `etablissementId` (string UUID) : identifiant de l'établissement
+        - `deviceId` (string, optionnel) : identifiant de l'appareil
+        - `duree` (number) : durée de la capture en secondes
+        - `capturedAt` (datetime ISO, optionnel) : horodatage de la capture
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [audio, etablissementId]
+              properties:
+                audio:
+                  type: string
+                  format: binary
+                  description: Fichier audio (WAV, MP3) — max 10 MB
+                etablissementId:
+                  type: string
+                  format: uuid
+                deviceId:
+                  type: string
+                duree:
+                  type: number
+                  example: 15
+                capturedAt:
+                  type: string
+                  format: date-time
+      responses:
+        '200':
+          description: Musique identifiée ou traitement terminé sans correspondance
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  captureId:
+                    type: string
+                    format: uuid
+                  statut:
+                    type: string
+                    enum: [processed, failed]
+                  resultat:
+                    type: object
+                    nullable: true
+                    properties:
+                      titre:
+                        type: string
+                      artiste:
+                        type: string
+                      isrc:
+                        type: string
+                        nullable: true
+                      label:
+                        type: string
+                        nullable: true
+                      genre:
+                        type: string
+                        nullable: true
+                      confidence:
+                        type: number
+        '502':
+          description: Erreur du service de reconnaissance (ACRCloud)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /audio/sync:
+    post:
+      tags: [Audio]
+      summary: Synchroniser des captures hors-ligne
+      description: >
+        Envoie un batch de captures audio enregistrées hors connexion.
+        Les captures sont sauvegardées en base avec le statut `pending` pour
+        traitement différé. Retourne HTTP 202 (Accepted).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [captures]
+              properties:
+                captures:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/AudioSyncItem'
+      responses:
+        '202':
+          description: Captures acceptées pour traitement
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+
+  /audio/statut/{captureId}:
+    get:
+      tags: [Audio]
+      summary: Statut d'une capture audio
+      description: Permet de vérifier si une capture a été traitée (`processed`), est en attente (`pending`) ou a échoué (`failed`).
+      parameters:
+        - name: captureId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Statut de la capture
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      statut:
+                        type: string
+                        enum: [pending, processing, processed, failed]
+        '404':
+          description: Capture introuvable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # DIFFUSIONS
+  # ══════════════════════════════════════════════════════════════════
+
+  /diffusions:
+    get:
+      tags: [Diffusions]
+      summary: Lister les diffusions
+      description: >
+        Liste paginée de toutes les diffusions musicales. Filtrable par établissement,
+        période ou artiste. Les admins voient tout, les autres voient
+        uniquement les diffusions de leurs établissements.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+        - name: etablissementId
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: artiste
+          in: query
+          description: Recherche partielle sur le nom de l'artiste
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Liste paginée des diffusions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+  /diffusions/{diffusionId}:
+    get:
+      tags: [Diffusions]
+      summary: Détails d'une diffusion
+      parameters:
+        - name: diffusionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Détails de la diffusion
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+        '404':
+          description: Diffusion introuvable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # DASHBOARD
+  # ══════════════════════════════════════════════════════════════════
+
+  /dashboard/kpis:
+    get:
+      tags: [Dashboard]
+      summary: KPIs globaux (admin)
+      description: >
+        Retourne les indicateurs clés de performance pour la période spécifiée :
+        nombre d'établissements actifs, total de diffusions, musiques et artistes uniques.
+        Réservé aux admins.
+      parameters:
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: KPIs calculés
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+
+  /dashboard/carte:
+    get:
+      tags: [Dashboard]
+      summary: Données cartographiques des établissements
+      description: >
+        Retourne les établissements avec leurs coordonnées GPS pour affichage
+        sur une carte interactive. Filtrable par statut et ville.
+      parameters:
+        - name: statut
+          in: query
+          schema:
+            type: string
+        - name: ville
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Données géolocalisées
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+
+  /dashboard/top-musiques:
+    get:
+      tags: [Dashboard]
+      summary: Top musiques les plus diffusées
+      parameters:
+        - name: limit
+          in: query
+          description: Nombre de résultats (5 à 50)
+          schema:
+            type: integer
+            default: 10
+            minimum: 5
+            maximum: 50
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Classement des musiques
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+
+  /dashboard/top-artistes:
+    get:
+      tags: [Dashboard]
+      summary: Top artistes les plus diffusés
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 10
+            minimum: 5
+            maximum: 50
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Classement des artistes
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /dashboard/evolution:
+    get:
+      tags: [Dashboard]
+      summary: Évolution journalière des diffusions
+      description: Retourne la courbe d'évolution du nombre de diffusions par jour sur la période.
+      parameters:
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Série temporelle des diffusions
+          content:
+            application/json:
+              schema:
+                type: object
+
+  # ══════════════════════════════════════════════════════════════════
+  # RAPPORTS
+  # ══════════════════════════════════════════════════════════════════
+
+  /rapports:
+    get:
+      tags: [Rapports]
+      summary: Lister les rapports
+      description: >
+        Les admins voient tous les rapports. Les autres utilisateurs voient
+        uniquement leurs propres rapports.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: typeRapport
+          in: query
+          schema:
+            type: string
+            enum: [etablissement, periode, artiste]
+        - name: startDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: endDate
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Liste paginée des rapports
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+    post:
+      tags: [Rapports]
+      summary: Générer un rapport
+      description: >
+        Démarre la génération asynchrone d'un rapport. La réponse est HTTP 202
+        (Accepted) avec le rapport en statut `en_cours`. Interrogez ensuite
+        `GET /rapports/{id}` pour connaître l'avancement, puis
+        `GET /rapports/{id}/telecharger` quand le statut est `termine`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRapportBody'
+      responses:
+        '202':
+          description: Rapport en cours de génération
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  data:
+                    type: object
+
+  /rapports/{rapportId}:
+    get:
+      tags: [Rapports]
+      summary: Détails et statut d'un rapport
+      parameters:
+        - name: rapportId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Détails du rapport
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      type:
+                        type: string
+                      statut:
+                        type: string
+                        enum: [en_cours, termine, erreur]
+                      format:
+                        type: string
+                      fichierUrl:
+                        type: string
+                        nullable: true
+
+  /rapports/{rapportId}/telecharger:
+    get:
+      tags: [Rapports]
+      summary: Télécharger un rapport généré
+      description: >
+        Retourne l'URL de téléchargement du fichier PDF ou Excel.
+        Disponible uniquement si le statut du rapport est `termine`.
+      parameters:
+        - name: rapportId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: URL de téléchargement disponible
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      url:
+                        type: string
+                        format: uri
+                      format:
+                        type: string
+                        enum: [pdf, excel]
+        '409':
+          description: Rapport non encore disponible
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # DEVICES
+  # ══════════════════════════════════════════════════════════════════
+
+  /devices:
+    get:
+      tags: [Devices]
+      summary: Lister les appareils enregistrés
+      description: >
+        Les admins voient tous les appareils. Les autres utilisateurs ne voient
+        que leurs propres appareils.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: etablissementId
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Liste des appareils
+          content:
+            application/json:
+              schema:
+                type: object
+
+    post:
+      tags: [Devices]
+      summary: Enregistrer ou mettre à jour un appareil
+      description: >
+        Enregistre un nouvel appareil mobile ou met à jour ses informations si
+        le `deviceId` est déjà connu. Retourne 201 (création) ou 200 (mise à jour).
+        Appelez cet endpoint à chaque démarrage de l'app pour maintenir le push token à jour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDeviceBody'
+      responses:
+        '200':
+          description: Appareil mis à jour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+        '201':
+          description: Appareil enregistré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  /devices/{deviceId}:
+    patch:
+      tags: [Devices]
+      summary: Mettre à jour un appareil
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                etablissementId:
+                  type: string
+                  format: uuid
+                  nullable: true
+                appVersion:
+                  type: string
+                osVersion:
+                  type: string
+                pushToken:
+                  type: string
+                  nullable: true
+                lastActiveAt:
+                  type: string
+                  format: date-time
+      responses:
+        '200':
+          description: Appareil mis à jour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+    delete:
+      tags: [Devices]
+      summary: Supprimer un appareil
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Appareil supprimé
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+
+  # ══════════════════════════════════════════════════════════════════
+  # NOTIFICATIONS
+  # ══════════════════════════════════════════════════════════════════
+
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: Lister les notifications
+      description: Retourne les notifications de l'utilisateur connecté, les plus récentes en premier.
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: nonLues
+          in: query
+          description: Si `true`, retourne uniquement les notifications non lues
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Liste des notifications
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        titre:
+                          type: string
+                        message:
+                          type: string
+                        estLue:
+                          type: boolean
+                        createdAt:
+                          type: string
+                          format: date-time
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+
+  /notifications/lire-tout:
+    post:
+      tags: [Notifications]
+      summary: Marquer toutes les notifications comme lues
+      responses:
+        '200':
+          description: Toutes les notifications marquées comme lues
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  message:
+                    type: string
+                  count:
+                    type: integer
+                    description: Nombre de notifications mises à jour
+
+  /notifications/{id}/lire:
+    post:
+      tags: [Notifications]
+      summary: Marquer une notification comme lue
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Notification marquée comme lue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessMessage'
+        '404':
+          description: Notification introuvable ou non autorisée
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # UPLOAD
+  # ══════════════════════════════════════════════════════════════════
+
+  /upload/image:
+    post:
+      tags: [Upload]
+      summary: Uploader une image
+      description: >
+        Upload d'une image (JPEG, PNG, WebP) vers le stockage distant (S3 / Supabase Storage).
+        Taille maximale : 5 MB. Retourne l'URL publique de l'image.
+
+        **Note** : cet endpoint retourne actuellement HTTP 501 si le stockage
+        n'est pas configuré en environnement de développement.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image:
+                  type: string
+                  format: binary
+                  description: Fichier image JPEG, PNG ou WebP — max 5 MB
+      responses:
+        '200':
+          description: Image uploadée avec succès
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  url:
+                    type: string
+                    format: uri
+        '400':
+          description: Format non supporté ou taille dépassée
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Stockage non configuré
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  # ══════════════════════════════════════════════════════════════════
+  # HEALTH
+  # ══════════════════════════════════════════════════════════════════
+
+  /health:
+    get:
+      tags: []
+      summary: Santé de l'API
+      description: Endpoint de vérification de disponibilité. Pas d'authentification requise.
+      security: []
+      responses:
+        '200':
+          description: API opérationnelle
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
